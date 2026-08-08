@@ -16,6 +16,8 @@ package management
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -26,13 +28,26 @@ import (
 	"k8s.io/client-go/rest"
 	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
 // idempotencyKeyLabel is the SandboxClaim metadata label that stores the
-// caller-supplied idempotency key. Using a label lets the API server filter
-// on it efficiently without a full list-and-scan.
+// caller-supplied idempotency key. Using a label keeps it observable via
+// kubectl and lets clients list claims by key for debugging.
 const idempotencyKeyLabel = "sandbox.intapp.com/idempotency-key"
+
+// terminalFailureReasons are Ready=False condition reasons that indicate the
+// claim has permanently failed and will not recover without user action.
+var terminalFailureReasons = map[string]struct{}{
+	sandboxv1beta1.SandboxReasonPodFailed:    {},
+	sandboxv1beta1.SandboxReasonPodSucceeded: {}, // pod finished — sandbox is done
+	"TemplateNotFound":                       {},
+	"WarmPoolNotFound":                       {},
+	"InvalidMetadata":                        {},
+	"EnvVarsInjectionRejected":               {},
+	"VolumeClaimTemplatesError":              {},
+}
 
 // Client wraps a controller-runtime client scoped to SandboxClaim operations.
 type Client struct {
@@ -54,26 +69,28 @@ func New(restConfig *rest.Config, defaultNamespace string) (*Client, error) {
 	return &Client{client: c, defaultNamespace: defaultNamespace}, nil
 }
 
-// Create creates a new SandboxClaim from the given request. The object name is
-// server-generated via GenerateName.
+// claimNameFromKey derives a deterministic, DNS-safe SandboxClaim name from a
+// caller-supplied idempotency key. Using a fixed name lets the K8s API server
+// enforce uniqueness atomically — two concurrent creates with the same key
+// both produce the same name, so only one succeeds; the other gets AlreadyExists.
+func claimNameFromKey(namespace, key string) string {
+	sum := sha256.Sum256([]byte(namespace + "/" + key))
+	return "sandbox-" + hex.EncodeToString(sum[:8]) // 16 hex chars, always valid DNS label
+}
+
+// Create creates a new SandboxClaim from the given request.
 //
-// If req.IdempotencyKey is set, Create first checks whether a SandboxClaim
-// carrying that key already exists in the namespace and returns it immediately
-// if found. This makes POST /v1/sandboxes safe to retry after a lost response.
+// Without an idempotency key the name is server-generated (GenerateName).
+//
+// With an idempotency key a deterministic name is derived from the key and
+// namespace so the K8s API server's name-uniqueness guarantee makes the
+// operation atomic: a concurrent duplicate create gets AlreadyExists and is
+// redirected to Get, which returns the winning claim. The key is also stamped
+// as a label for observability.
 func (c *Client) Create(ctx context.Context, req *CreateSandboxRequest) (*extensionsv1beta1.SandboxClaim, error) {
 	ns := req.Namespace
 	if ns == "" {
 		ns = c.defaultNamespace
-	}
-
-	if req.IdempotencyKey != "" {
-		existing, err := c.findByIdempotencyKey(ctx, ns, req.IdempotencyKey)
-		if err != nil {
-			return nil, fmt.Errorf("check idempotency key: %w", err)
-		}
-		if existing != nil {
-			return existing, nil
-		}
 	}
 
 	labels := map[string]string{}
@@ -81,12 +98,18 @@ func (c *Client) Create(ctx context.Context, req *CreateSandboxRequest) (*extens
 		labels[idempotencyKeyLabel] = req.IdempotencyKey
 	}
 
+	objMeta := metav1.ObjectMeta{
+		Namespace: ns,
+		Labels:    labels,
+	}
+	if req.IdempotencyKey != "" {
+		objMeta.Name = claimNameFromKey(ns, req.IdempotencyKey)
+	} else {
+		objMeta.GenerateName = "sandbox-"
+	}
+
 	claim := &extensionsv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: "sandbox-",
-			Namespace:    ns,
-			Labels:       labels,
-		},
+		ObjectMeta: objMeta,
 		Spec: extensionsv1beta1.SandboxClaimSpec{
 			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{
 				Name: req.WarmPool,
@@ -102,14 +125,12 @@ func (c *Client) Create(ctx context.Context, req *CreateSandboxRequest) (*extens
 		}
 	}
 
-	if len(req.Env) > 0 {
-		for _, e := range req.Env {
-			claim.Spec.Env = append(claim.Spec.Env, extensionsv1beta1.EnvVar{
-				Name:          e.Name,
-				Value:         e.Value,
-				ContainerName: e.ContainerName,
-			})
-		}
+	for _, e := range req.Env {
+		claim.Spec.Env = append(claim.Spec.Env, extensionsv1beta1.EnvVar{
+			Name:          e.Name,
+			Value:         e.Value,
+			ContainerName: e.ContainerName,
+		})
 	}
 
 	if len(req.Labels) > 0 || len(req.Annotations) > 0 {
@@ -118,6 +139,9 @@ func (c *Client) Create(ctx context.Context, req *CreateSandboxRequest) (*extens
 	}
 
 	if err := c.client.Create(ctx, claim); err != nil {
+		if k8serrors.IsAlreadyExists(err) && req.IdempotencyKey != "" {
+			return c.Get(ctx, ns, claim.Name)
+		}
 		return nil, fmt.Errorf("create SandboxClaim: %w", err)
 	}
 	return claim, nil
@@ -128,7 +152,7 @@ func (c *Client) Get(ctx context.Context, namespace, name string) (*extensionsv1
 	claim := &extensionsv1beta1.SandboxClaim{}
 	key := runtimeclient.ObjectKey{Namespace: namespace, Name: name}
 	if err := c.client.Get(ctx, key, claim); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("get SandboxClaim %s/%s: %w", namespace, name, err)
 	}
 	return claim, nil
 }
@@ -161,26 +185,14 @@ func (c *Client) Delete(ctx context.Context, namespace, name string) error {
 	return nil
 }
 
-// findByIdempotencyKey returns the first SandboxClaim in namespace whose
-// idempotencyKeyLabel matches key, or nil if none exists.
-func (c *Client) findByIdempotencyKey(ctx context.Context, namespace, key string) (*extensionsv1beta1.SandboxClaim, error) {
-	list := &extensionsv1beta1.SandboxClaimList{}
-	opts := []runtimeclient.ListOption{
-		runtimeclient.InNamespace(namespace),
-		runtimeclient.MatchingLabels{idempotencyKeyLabel: key},
-	}
-	if err := c.client.List(ctx, list, opts...); err != nil {
-		return nil, fmt.Errorf("list SandboxClaims by idempotency key: %w", err)
-	}
-	if len(list.Items) == 0 {
-		return nil, nil
-	}
-	return &list.Items[0], nil
-}
-
-// toResponse converts a SandboxClaim into an API response. The Ready condition
-// drives the Status field; ConnectionInfo is populated when the claim is Ready
-// and a Sandbox name has been assigned.
+// toResponse converts a SandboxClaim into an API response.
+//
+// Status derivation from the Ready condition:
+//   - Ready=True                                        → "Ready"
+//   - Ready=False, Reason=ClaimExpired|SandboxExpired   → "Expired"
+//   - Ready=False, Reason in terminalFailureReasons     → "Failed"
+//   - Ready=False, any other reason (transient)         → "Pending"
+//   - No Ready condition yet                            → "Pending"
 func (c *Client) toResponse(claim *extensionsv1beta1.SandboxClaim) *SandboxResponse {
 	resp := &SandboxResponse{
 		ID:          claim.Name,
@@ -190,7 +202,6 @@ func (c *Client) toResponse(claim *extensionsv1beta1.SandboxClaim) *SandboxRespo
 		CreatedAt:   claim.CreationTimestamp.Time,
 	}
 
-	// Map conditions into ConditionInfo and determine overall status.
 	for _, cond := range claim.Status.Conditions {
 		resp.Conditions = append(resp.Conditions, ConditionInfo{
 			Type:    cond.Type,
@@ -200,10 +211,25 @@ func (c *Client) toResponse(claim *extensionsv1beta1.SandboxClaim) *SandboxRespo
 		})
 	}
 
-	readyCond := meta.FindStatusCondition(claim.Status.Conditions, "Ready")
-	if readyCond != nil && readyCond.Status == metav1.ConditionTrue {
+	readyCond := meta.FindStatusCondition(claim.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	if readyCond == nil {
+		return resp
+	}
+
+	switch {
+	case readyCond.Status == metav1.ConditionTrue:
 		resp.Status = "Ready"
 		resp.Ready = true
+
+	case readyCond.Reason == extensionsv1beta1.ClaimExpiredReason,
+		readyCond.Reason == sandboxv1beta1.SandboxReasonExpired:
+		resp.Status = "Expired"
+
+	case isTerminalFailure(readyCond.Reason):
+		resp.Status = "Failed"
+
+	default:
+		resp.Status = "Pending"
 	}
 
 	if resp.Ready && resp.SandboxName != "" {
@@ -218,4 +244,9 @@ func (c *Client) toResponse(claim *extensionsv1beta1.SandboxClaim) *SandboxRespo
 	}
 
 	return resp
+}
+
+func isTerminalFailure(reason string) bool {
+	_, ok := terminalFailureReasons[reason]
+	return ok
 }
